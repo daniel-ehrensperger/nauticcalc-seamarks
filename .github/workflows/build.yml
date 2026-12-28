@@ -38,9 +38,11 @@ jobs:
     # swift-corelibs-foundation auf Linux nicht in jeder Version hat. Für
     # öffentliche Repos kosten die Minuten nichts.
     runs-on: macos-15
-    timeout-minutes: 60
+    # Eine Abfrage je Zelle, nacheinander: Ende 2026 bis etwa 1 min je
+    # Alpenzelle, dazu Pausen bei Wiederholungen.
+    timeout-minutes: 120
     steps:
-      - uses: actions/checkout@v4
+      - uses: actions/checkout@v5
 
       - name: Veröffentlichten Index für die Schrumpf-Prüfung holen
         run: |

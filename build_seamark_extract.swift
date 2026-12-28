@@ -14,8 +14,10 @@
 //
 // Warum Overpass hier und nicht in der App: Die öffentlichen Server sind
 // nicht für App-Verkehr gedacht, ihre Grenze gilt für alle Nutzer einer App
-// zusammen. Dieses Skript schickt EINE Abfrage je Baugebiet, nacheinander,
-// z. B. einmal pro Woche. Kein Gerät fragt Overpass.
+// zusammen. Dieses Skript schickt EINE Abfrage je Zelle, nacheinander,
+// z. B. einmal pro Woche. Kein Gerät fragt Overpass. (Bis Dezember 2026 war
+// es eine je Baugebiet; die für die Alpen lief ab dem 2026-12-07 jede Woche
+// ins Zeitlimit von 600 s.)
 //
 // Welcher Server: NICHT overpass-api.de. Dessen Überlastseite (HTTP 502,
 // 2026-11-19) sagt, der Server sei für Werkzeuge gedacht, die Menschen
@@ -33,7 +35,8 @@
 //
 // ⚠️ Overpass meldet eine abgebrochene Abfrage (Zeitlimit, Speicher) mit
 // HTTP 200 und einem `remark`, die Liste ist dann leer oder halb. Das Skript
-// bricht in dem Fall ab, statt Löcher auszuliefern. Zusätzlich vergleicht es
+// wiederholt die Zelle und bricht ab, wenn auch das nicht hilft, statt Löcher
+// auszuliefern. Zusätzlich vergleicht es
 // mit dem vorigen Index: Schrumpft eine Zelle mit mindestens 20 Objekten auf
 // weniger als die Hälfte, schreibt es nichts (übersteuern mit `--force`).
 //
@@ -173,6 +176,9 @@ struct OverpassResponse: Decodable {
         let maxlon: Double
     }
     struct Element: Decodable {
+        /// Knoten, Linien und Relationen zählen in OSM getrennt.
+        var key: String { "\(type)/\(id)" }
+
         let type: String
         let id: Int64
         let lat: Double?
@@ -186,7 +192,7 @@ struct OverpassResponse: Decodable {
     let elements: [Element]
 }
 
-func query(for area: Area) -> String {
+func query(for cell: Cell) -> String {
     // Alle Objekte tragen `seamark:type` (Kieler Bucht, 2026-11-19: 2 912 von
     // 2 912). Die zwei Licht-Zeilen fangen ein Feuer ohne Typ trotzdem auf.
     //
@@ -201,22 +207,60 @@ func query(for area: Area) -> String {
     // Knoten mit `body` (Koordinaten), Linien/Relationen nur mit Hüllrechteck
     // — `body` würde für Linien sämtliche Knoten-IDs mitschicken.
     """
-    [out:json][timeout:600][maxsize:1073741824][bbox:\(area.south),\(area.west),\(area.north),\(area.east)];
+    [out:json][timeout:300][maxsize:1073741824][bbox:\(cell.lat),\(cell.lon),\(cell.lat + 1),\(cell.lon + 1)];
     (nwr["seamark:type"];nwr["seamark:light:character"];nwr["seamark:light:1:character"];nwr[leisure~"^(marina|slipway)$"];)->.all;
     node.all; out body;
     (way.all; relation.all;); out tags bb;
     """
 }
 
-func fetch(_ area: Area, options: Options) async -> Data {
+/// Der lesbare Anfang einer Antwort, die kein JSON ist. Overpass verpackt
+/// Fehler in eine HTML-Seite, deren Kopf nichts verrät.
+func excerpt(_ data: Data) -> String {
+    let text = String(decoding: data, as: UTF8.self)
+    let body = text.range(of: "<body>").map { String(text[$0.upperBound...]) } ?? text
+    let plain = body.replacingOccurrences(of: "<[^>]+>", with: " ", options: .regularExpression)
+    return String(plain.split(whereSeparator: \.isWhitespace).joined(separator: " ").prefix(500))
+}
+
+/// Die Fehlermeldung, wenn Overpass die Abfrage abgebrochen hat (HTTP 200,
+/// Liste leer oder halb), sonst `nil`.
+func abortRemark(_ response: OverpassResponse) -> String? {
+    guard let remark = response.remark, remark.lowercased().contains("error") else { return nil }
+    return remark
+}
+
+/// Holt alle Zellen eines Baugebiets nacheinander und fügt sie zu einer
+/// Antwort zusammen. Eine Linie über mehrere Zellen kommt mehrfach und bleibt
+/// einmal; `split` verteilt sie danach über ihr Hüllrechteck. Als Datenstand
+/// gilt der älteste, falls der Server während des Laufs aktualisiert.
+func fetch(_ area: Area, options: Options) async -> OverpassResponse {
+    var seen = Set<String>()
+    var elements: [OverpassResponse.Element] = []
+    var oldest: String?
+    for (index, cell) in area.cells.enumerated() {
+        if index > 0 { try? await Task.sleep(nanoseconds: 2_000_000_000) }
+        let start = Date()
+        let response = await fetch(cell, options: options)
+        elements += response.elements.filter { seen.insert($0.key).inserted }
+        // ISO 8601 in UTC: alphabetisch = zeitlich sortiert.
+        let timestamp = response.osm3s.timestamp_osm_base
+        oldest = min(oldest ?? timestamp, timestamp)
+        print("  \(cell.id): \(response.elements.count) Objekte in \(Int(Date().timeIntervalSince(start))) s")
+    }
+    guard let oldest else { fail("Baugebiet \(area.id) hat keine Zellen") }
+    return OverpassResponse(osm3s: .init(timestamp_osm_base: oldest), remark: nil, elements: elements)
+}
+
+func fetch(_ cell: Cell, options: Options) async -> OverpassResponse {
     guard let url = URL(string: options.endpoint) else { fail("ungültiger Endpunkt \(options.endpoint)") }
     var request = URLRequest(url: url)
     request.httpMethod = "POST"
-    request.timeoutInterval = 900
+    request.timeoutInterval = 420
     request.setValue(options.userAgent, forHTTPHeaderField: "User-Agent")
     request.setValue("application/x-www-form-urlencoded", forHTTPHeaderField: "Content-Type")
     var form = URLComponents()
-    form.queryItems = [URLQueryItem(name: "data", value: query(for: area))]
+    form.queryItems = [URLQueryItem(name: "data", value: query(for: cell))]
     // `+` bleibt in URLComponents stehen und hiesse im Formular „Leerzeichen".
     request.httpBody = Data((form.percentEncodedQuery ?? "").replacingOccurrences(of: "+", with: "%2B").utf8)
 
@@ -228,7 +272,24 @@ func fetch(_ area: Area, options: Options) async -> Data {
         do {
             let (data, response) = try await URLSession.shared.data(for: request)
             let status = (response as? HTTPURLResponse)?.statusCode ?? 0
-            if status == 200 { return data }
+            if status == 200 {
+                // Auch eine HTML-Fehlerseite kann mit HTTP 200 kommen
+                // (2026-12-28, kurz nach einem 429).
+                let result = try? JSONDecoder().decode(OverpassResponse.self, from: data)
+                if let result, abortRemark(result) == nil {
+                    if let note = result.remark { print("  Hinweis von Overpass: \(note)") }
+                    return result
+                }
+                let remark = result.flatMap(abortRemark) ?? "kein Overpass-JSON: \(excerpt(data))"
+                // Ein Zeitlimit hängt von der Last ab, ein neuer Versuch
+                // lohnt sich. Zu wenig Speicher bleibt zu wenig Speicher.
+                guard attempt < attempts, !remark.lowercased().contains("out of memory") else {
+                    fail("Overpass hat die Abfrage für \(cell.id) abgebrochen, Daten unvollständig: \(remark)")
+                }
+                print("  \(cell.id): \(remark) Neuer Versuch in \(pause) s")
+                try? await Task.sleep(nanoseconds: UInt64(pause) * 1_000_000_000)
+                continue
+            }
             // 429 = Zeitfenster belegt, 502/503/504 = Server überlastet (am
             // 2026-11-19 kam 502 nach 0,6 s). Overpass verlangt mindestens
             // 30 s Pause vor dem nächsten Versuch.
@@ -236,16 +297,16 @@ func fetch(_ area: Area, options: Options) async -> Data {
                 fail("Overpass lehnt den User-Agent \"\(options.userAgent)\" ab (HTTP 406) — --user-agent setzen")
             }
             guard [429, 502, 503, 504].contains(status), attempt < attempts else {
-                fail("Overpass antwortet für \(area.id) mit HTTP \(status)")
+                fail("Overpass antwortet für \(cell.id) mit HTTP \(status)")
             }
-            print("  HTTP \(status), neuer Versuch in \(pause) s")
+            print("  \(cell.id): HTTP \(status), neuer Versuch in \(pause) s")
         } catch {
-            guard attempt < attempts else { fail("Overpass für \(area.id) nicht erreichbar: \(error.localizedDescription)") }
-            print("  \(error.localizedDescription), neuer Versuch in \(pause) s")
+            guard attempt < attempts else { fail("Overpass für \(cell.id) nicht erreichbar: \(error.localizedDescription)") }
+            print("  \(cell.id): \(error.localizedDescription), neuer Versuch in \(pause) s")
         }
         try? await Task.sleep(nanoseconds: UInt64(pause) * 1_000_000_000)
     }
-    fail("Overpass für \(area.id): kein Versuch erfolgreich")
+    fail("Overpass für \(cell.id): kein Versuch erfolgreich")
 }
 
 // MARK: - Ausgabe
@@ -352,6 +413,9 @@ func split(_ response: OverpassResponse, area: Area) -> [Cell: [SeamarkObject]] 
 
 // MARK: - Ablauf
 
+// Zeilenweise ausgeben: Sonst zeigt das CI-Log den Fortschritt erst am Ende.
+setvbuf(stdout, nil, _IOLBF, 0)
+
 let options = parseOptions(CommandLine.arguments)
 guard let areasPath = options.areasPath, let outPath = options.outPath else {
     fail("Aufruf: --areas <seamark_areas.json> --out <Ordner> [--area <id>]… [--force]")
@@ -387,29 +451,22 @@ var shrunk: [String] = []
 
 for (index, area) in selected.enumerated() {
     print("\(area.name) (\(area.id)): \(area.cells.count) Zellen")
-    let data: Data
+    let response: OverpassResponse
     if let responsePath = options.responsePath {
         guard let file = try? Data(contentsOf: URL(fileURLWithPath: responsePath)) else {
             fail("\(responsePath) nicht lesbar")
         }
-        data = file
-    } else {
-        if index > 0 { try? await Task.sleep(nanoseconds: 5_000_000_000) }
-        data = await fetch(area, options: options)
-    }
-
-    let response: OverpassResponse
-    do {
-        response = try JSONDecoder().decode(OverpassResponse.self, from: data)
-    } catch {
-        let head = String(decoding: data.prefix(300), as: UTF8.self)
-        fail("Antwort für \(area.id) ist kein Overpass-JSON: \(head)")
-    }
-    if let remark = response.remark {
-        if remark.lowercased().contains("error") {
+        do {
+            response = try JSONDecoder().decode(OverpassResponse.self, from: file)
+        } catch {
+            fail("\(responsePath) ist kein Overpass-JSON: \(excerpt(file))")
+        }
+        if let remark = abortRemark(response) {
             fail("Overpass hat die Abfrage für \(area.id) abgebrochen, Daten unvollständig: \(remark)")
         }
-        print("  Hinweis von Overpass: \(remark)")
+    } else {
+        if index > 0 { try? await Task.sleep(nanoseconds: 5_000_000_000) }
+        response = await fetch(area, options: options)
     }
 
     let cells = split(response, area: area)
